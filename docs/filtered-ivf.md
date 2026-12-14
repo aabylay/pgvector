@@ -65,7 +65,7 @@ The planner offers `IvfPrefilterScan` and `IvfIncludeScan` only when all of the 
 
 - The target is a plain table or materialized view (partition children with `RELOPT_OTHER_MEMBER_REL` are supported) with no `TABLESAMPLE`.
 - The table has no dropped columns (`attisdropped`) and no columns with missing default values (`atthasmissing`). The custom scan requires the child `IndexScan` to emit physical heap tuples (`build_physical_tlist`) so the parent node can project from them.
-- The child path is an ordered, unparameterized IVFFlat `IndexPath`.
+- The child path is an ordered, unparameterized IVFFlat `IndexPath` with finite startup and total costs (paths rejected by `ivfflatcostestimate`, such as queries without `LIMIT` while `enable_seqscan` is on, are skipped).
 - Parallel execution is disabled (`parallel_safe = false`) on the custom path.
 - The IVFFlat index still has exactly one key column (the vector). `amcanmulticol` remains `false`.
 
@@ -123,11 +123,11 @@ No on-disk format changes are needed. The B-tree is scanned through PostgreSQL's
 
 Before pulling the first tuple from the child `IndexScan`, `IvfPrefilterScan` initializes the child's scan descriptor (if not already open) and passes the TID set pointer via `IvfflatScanSetPrefilter`.
 
-Inside `GetScanItems` (`ScoreVectorPage`), each index tuple's heap TID (`itup->t_tid`) is checked against the TID set **before** reading the vector datum, computing distance, or inserting into the tuplesort. On a Version 2 index, the 4-byte entry header is unwrapped first so `t_tid` can be read normally.
+Inside `GetScanItems` (`ScoreVectorPage`), each index tuple's heap TID (`itup->t_tid`) is checked against the TID set **before** reading the vector datum, computing distance, or calling `AddScanItem` (which inserts into `IvfflatBinaryHeap` and only spills to `tuplesort` past `work_mem`). On a Version 1 index, `ReadStream` prefetching continues to feed `ScoreVectorPage`; on a Version 2 index, the 4-byte entry header is unwrapped first so `t_tid` can be read normally.
 
 ### 4.4 Cost Model (`CostPrefilterPath`)
 
-The prefilter cost starts from the child IVFFlat path's cost and applies a delta for one batch of `ivfflat.probes` lists. With `N` table rows, `lists` and `dimensions` read from the metapage, selectivity `sel`, and `T = N × min(probes / lists, 1)`:
+The prefilter cost starts from the child IVFFlat path's cost and applies a delta for one batch of `IvfflatGetProbes(lists)` lists (`probes`, or `round(sqrt(lists))` when `ivfflat.probes = -1`). With `N` table rows, `lists` and `dimensions` read from the metapage, selectivity `sel`, and `T = N × min(probes / lists, 1)`:
 
 - **Added to startup and total cost:**
   - B-tree descent (`log2(N) × cpu_operator_cost`), draining `sel × N` tuples (`cpu_index_tuple_cost + cpu_operator_cost` per tuple), and reading `ceil(sel × btree_pages)` leaf pages at `random_page_cost`.
@@ -248,11 +248,11 @@ For each probed list in the current batch, `ScanIncludedList` executes four step
      - If `hits × local_page_cost >= pages × seq_page_cost`, it walks the vector chain sequentially from `startPage` and computes distances only for items in the passing set.
      - Otherwise, it reads only the matching vector pages from the directory and computes distances for items in the passing set.
 
-If a Version 2 index is scanned without an active include filter (for example, an unfiltered query or a query using `IvfPrefilterScan`), the scan simply walks `startPage`, unwraps the 4-byte `entry_id` header, and never opens the column chains or the directory.
+If a Version 2 index is scanned without an active include filter (for example, an unfiltered query or a query using `IvfPrefilterScan`), the scan simply walks `startPage` via `ReadBuffer`, unwraps the 4-byte `entry_id` header, and never opens the column chains or the directory. Version 2 scans skip the Version 1 `ReadStream` `lastContiguousPage` range heuristic because vector, column, and directory pages are interleaved per list during build and empty lists leave `startPage` invalid.
 
 ### 5.5 Cost Model (`CostIncludePath`)
 
-Unlike `CostPrefilterPath`, `CostIncludePath` computes the cost from scratch based on the expected number of lists `P` the scan will open.
+Unlike `CostPrefilterPath`, `CostIncludePath` computes the cost from scratch based on the expected number of lists `P` the scan will open, resolving `ivfflat.probes` with `IvfflatGetProbes(lists)` (`round(sqrt(lists))` when `-1`).
 
 Let `C = table_rows / lists`, `σ_push` be the selectivity of the filter pushed to `IvfIncludeScan` (for a partly pushed clause, the selectivity of the pushed part), and `σ_all` be the selectivity of all restriction clauses on the table:
 
@@ -261,6 +261,7 @@ Let `C = table_rows / lists`, `σ_push` be the selectivity of the filter pushed 
    - With `iterative_scan = relaxed_order` and no `LIMIT`: `P = min(max(max_probes, probes), lists)`.
    - With `iterative_scan = relaxed_order` and `LIMIT k`: enough lists so expected survivors `P × C × σ_all >= k`, rounded up to a multiple of `batch = min(probes, lists)` and capped at `min(max(max_probes, probes), lists)`.
 2. **Startup cost (all index work):**
+   - Query-vector `indexorderbys` evaluation cost (`cost_qual_eval`).
    - `center_io`: Sequential I/O to read all list centers once.
    - `P × C × cost_filter`: CPU cost (`leaves × cpu_operator_cost`) plus sequential page I/O to read one column chain per leaf (using the column's planner average width `get_attavgwidth` plus 4-byte entry header and 4-byte line pointer).
    - `vector_io`: The cheaper of sequential I/O across all vector pages in `P` lists (`vector_pages × seq_page_cost`) or directory-guided I/O on expected hit pages (`vector_pages × hit_fraction × local_page_cost`), where `hit_fraction = 1 - (1 - σ_push)^tuples_per_page`.
@@ -298,7 +299,7 @@ Neither custom scan wraps the other. When a query matches both a B-tree and an `
 | `ivfflat.include_mem` | `-1` (`work_mem`) | Maximum memory for one IVF list's passing set, in kB. |
 | `ivfflat.iterative_scan` | `off` | Set to `relaxed_order` to probe additional list batches until `LIMIT` is met. |
 | `ivfflat.max_probes` | `32768` | Maximum lists opened when `ivfflat.iterative_scan` is enabled. |
-| `ivfflat.probes` | `1` | Number of lists probed in the initial batch and in each iterative batch. |
+| `ivfflat.probes` | `-1` (`round(sqrt(lists))`) | Number of lists probed in the initial batch and in each iterative batch. |
 
 ### `EXPLAIN` Output
 

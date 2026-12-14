@@ -67,12 +67,12 @@ At the top of `src/ivfprefilter.c`, we instantiate PostgreSQL's built-in `simple
 - `IvfflatPrefilterAdd(pf, tid)` inserts a TID and returns `false` if `members >= maxEntries` (memory budget exceeded).
 - `IvfflatPrefilterContains(pf, tid)` checks if a TID is in the hash table.
 
-### Step 2: Planner Hook (`IvfPrefilterSetRelPathlist` in `src/ivfprefilter.c`)
+### Step 2: Planner Hook (`IvfflatPrefilterPathlistHook` in `src/ivfprefilter.c`)
 
-When PostgreSQL finishes building paths for a table, `IvfPrefilterSetRelPathlist()` runs:
+When PostgreSQL finishes building paths for a table, `IvfflatPrefilterPathlistHook()` runs:
 
-1. **Check table and clauses:** Verifies `ivfflat.prefilter` is on, the table has `WHERE` clauses (`rel->baserestrictinfo`), and the table can emit physical tuples (`CanBuildPhysicalTlist()`).
-2. **Match `WHERE` clauses to a B-tree index (`ChooseBestBtreeIndex` / `MatchBtreeIndex`):**
+1. **Check table and clauses:** Verifies `ivfflat.prefilter` is on, the table has `WHERE` clauses (`rel->baserestrictinfo`), there are finite-cost ordered IVFFlat `IndexPath`s (`isfinite(ipath->path.startup_cost) && isfinite(ipath->path.total_cost)`), and the table can emit physical tuples (`RelationGetDescr` has no dropped or missing-value columns).
+2. **Match `WHERE` clauses to a B-tree index (`ChooseBtreeIndex` / `MatchBtreeIndex`):**
    - Loops over all valid B-tree indexes on the table.
    - For each `RestrictInfo`, checks `restriction_is_securely_promotable()` (so row-level security policies cannot be bypassed) and calls `MatchClauseToBtreeColumn()`.
    - Accepts `col OP expr`, `expr OP col` (if the operator can be commuted), `col IN (...)` (`ScalarArrayOpExpr` with `useOr = true`), and `col IS [NOT] NULL`, as long as the operator belongs to the B-tree column's opfamily and collation matches.
@@ -109,7 +109,7 @@ If PostgreSQL picks the `CustomPath` as the cheapest path, it calls `IvfPrefilte
 
 ### Step 5: Where the IVFFlat Scan Checks the TID Set (`src/ivfscan.c`)
 
-Inside `ScoreVectorPage()` (`src/ivfscan.c:391`), right before extracting the vector datum and computing distance, we added a 3-line check:
+Inside `ScoreVectorPage()` (`src/ivfscan.c`), right before extracting the vector datum and computing distance, we added a 3-line check:
 
 ```c
 if (so->prefilter != NULL &&
@@ -117,7 +117,7 @@ if (so->prefilter != NULL &&
     continue;
 ```
 
-If the vector's heap TID is not in the B-tree TID set, `ScoreVectorPage()` skips the distance calculation and never puts the tuple into the tuplesort.
+If the vector's heap TID is not in the B-tree TID set, `ScoreVectorPage()` skips the distance calculation and never calls `AddScanItem()` to insert into the scan's `IvfflatBinaryHeap` / `tuplesort`. On Version 1 indexes, `ReadStream` prefetching feeds pages straight into `ScoreVectorPage()`.
 
 ---
 
@@ -176,14 +176,14 @@ Because items on the vector chain and items on the narrow included-column chains
 2. Walks the **vector chain** first. For each item whose `t_tid` is reported dead by PostgreSQL's `callback()`, records its offset for deletion and inserts its `entry_id` into `dead`.
 3. Deletes the dead vector items with `PageIndexMultiDelete()`, recomputes the vector page's `min_entry_id` / `max_entry_id` / `live_items` (`IvfflatPageOpaqueRecompute()`), and updates the matching `IvfflatVectorDirEntry` (`UpdateDirectoryEntry()`).
 4. Walks each **included-column chain** `0 .. includeCount - 1`, deletes every item whose `entry_id` is in `dead`, and recomputes each page's opaque header.
-5. Decrements `list->live_count` (never `entry_hwm`) and rewinds each chain's `insertPage` to the first page that freed space.
+5. Decrements `list->live_count` (never `entry_hwm`), rewinds each chain's `insertPage` to the first page that freed or already has space, and reports block progress via `UpdateProgress()` using `info->strategy`.
 
 ---
 
 ### Part B: Planner, `CustomScan`, and Scan Engine (`src/ivfinclude.c` and `src/ivfscan.c`)
 
 #### 1. Building the Filter Tree at Plan Time (`src/ivfinclude.c`)
-When PostgreSQL finishes building paths for a table, `IvfIncludeSetRelPathlist()` checks if the table has a Version 2 IVFFlat index (`IvfflatReadMeta()`) and calls `MatchIncludeIndex()`:
+When PostgreSQL finishes building paths for a table, `IvfflatIncludePathlistHook()` skips infinite-cost `IndexPath`s (such as no-`LIMIT` scans when `enable_seqscan` is on) and calls `MatchIncludeIndex()`:
 
 - **Clause matching (`MatchIncludeClause` / `MakeIncludeLeaf`):**
   - Checks if a leaf predicate (`OpExpr`, `ScalarArrayOpExpr` with `useOr = true`, or `NullTest` `IS NULL`) touches a single column that is in the index's `INCLUDE` list (`index->indexkeys[nkeycolumns + chain]`), and uses an operator from that column's default B-tree opfamily.
@@ -215,7 +215,7 @@ When the query starts:
 3. On the first `IvfIncludeExec()` call, `InjectIncludeFilter()` calls `IvfflatScanSetIncludeFilter(child->iss_ScanDesc, &node->filter)` to set `so->includeFilter` on the child IVFFlat scan.
 
 #### 4. Per-List Execution Inside the IVFFlat Scan (`src/ivfscan.c`)
-When `GetScanItems()` probes a list on a Version 2 index with `so->includeFilter` installed, it calls `ScanIncludedList()` (`src/ivfscan.c:676`):
+When `GetScanItems()` probes a list on a Version 2 index (bypassing Version 1's contiguous `ReadStream` path) with `so->includeFilter` installed, it calls `ScanIncludedList()` (`src/ivfscan.c`):
 
 1. **Read the list header (`CopyListHeaderV2`):** copies `startPage`, `dirStartPage`, `entry_hwm`, `live_count`, and the `includeChains[]` array out of the list page.
 2. **Create the passing set (`PassCreate`):**
@@ -239,4 +239,4 @@ When `GetScanItems()` probes a list on a Version 2 index with `so->includeFilter
      if (checkSet && !PassHas(set, IvfflatEntryGetId(item)))
          continue;
      ```
-   - Only surviving vectors are unpacked, scored with the distance function, and inserted into the tuplesort.
+   - Only surviving vectors are unpacked, scored with the distance function, and passed to `AddScanItem()` (`IvfflatBinaryHeap`, spilling to `tuplesort` if exceeding `work_mem`).
