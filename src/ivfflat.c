@@ -14,6 +14,7 @@
 #include "commands/vacuum.h"
 #include "fmgr.h"
 #include "ivfflat.h"
+#include "ivfinclude.h"
 #include "nodes/pg_list.h"
 #include "optimizer/cost.h"
 #include "utils/catcache.h"
@@ -74,6 +75,22 @@ IvfflatInit(void)
 	DefineCustomIntVariable("ivfflat.max_probes", "Sets the max number of probes for iterative scans",
 							NULL, &ivfflat_max_probes,
 							IVFFLAT_MAX_LISTS, IVFFLAT_MIN_LISTS, IVFFLAT_MAX_LISTS, PGC_USERSET, GUC_EXPLAIN, NULL, NULL, NULL);
+
+	DefineCustomBoolVariable("ivfflat.prefilter", "Enables B-tree pre-filtering for filtered scans",
+							 NULL, &ivfflat_prefilter,
+							 true, PGC_USERSET, GUC_EXPLAIN, NULL, NULL, NULL);
+
+	DefineCustomIntVariable("ivfflat.prefilter_mem", "Sets the memory budget for the prefilter TID set",
+							"-1 means use work_mem.", &ivfflat_prefilter_mem,
+							-1, -1, MAX_KILOBYTES, PGC_USERSET, GUC_UNIT_KB | GUC_EXPLAIN, NULL, NULL, NULL);
+
+	DefineCustomBoolVariable("ivfflat.include_filter", "Enables included-column filtering for ivfflat scans",
+							 NULL, &ivfflat_include_filter,
+							 true, PGC_USERSET, GUC_EXPLAIN, NULL, NULL, NULL);
+
+	DefineCustomIntVariable("ivfflat.include_mem", "Sets the memory budget for the included-column passing set",
+							"-1 means use work_mem.", &ivfflat_include_mem,
+							-1, -1, MAX_KILOBYTES, PGC_USERSET, GUC_UNIT_KB | GUC_EXPLAIN, NULL, NULL, NULL);
 
 	MarkGUCPrefixReserved("ivfflat");
 }
@@ -426,7 +443,7 @@ ivfflathandler(PG_FUNCTION_ARGS)
 		.ampredlocks = false,
 		.amcanparallel = false,
 		.amcanbuildparallel = true,
-		.amcaninclude = false,
+		.amcaninclude = true,
 		.amusemaintenanceworkmem = false,
 		.amsummarizing = false,
 		.amparallelvacuumoptions = VACUUM_OPTION_PARALLEL_BULKDEL,
@@ -487,7 +504,7 @@ ivfflathandler(PG_FUNCTION_ARGS)
 #if PG_VERSION_NUM >= 170000
 	amroutine->amcanbuildparallel = true;
 #endif
-	amroutine->amcaninclude = false;
+	amroutine->amcaninclude = true;
 	amroutine->amusemaintenanceworkmem = false; /* not used during VACUUM */
 #if PG_VERSION_NUM >= 160000
 	amroutine->amsummarizing = false;

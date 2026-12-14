@@ -1,5 +1,7 @@
 ## 1.0.1 (unreleased)
 
+- Added IVFFlat included columns, filtered inside the scan via `IvfIncludeScan`
+- Added IVFFlat pre-filtering via `IvfPrefilterScan` (uses an existing B-tree on the filter column)
 - Fixed compilation error with musl on aarch64
 
 ## 1.0.0 (2026-12-08)
