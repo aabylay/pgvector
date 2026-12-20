@@ -12,6 +12,8 @@
 #include "hnsw.h"
 #include "ivfflat.h"
 #include "ivfinclude.h"
+#include "ivfincrabitq.h"
+#include "ivfincrabitqinclude.h"
 #include "lib/stringinfo.h"
 #include "libpq/pqformat.h"
 #include "port.h"				/* for strtof() */
@@ -60,6 +62,8 @@ _PG_init(void)
 	IvfflatInit();
 	IvfflatPrefilterInit();
 	IvfflatIncludeInit();
+	IvfincrabitqInit();
+	IvfincrabitqIncludeInit();
 }
 
 /*
