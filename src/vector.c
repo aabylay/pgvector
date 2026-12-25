@@ -14,6 +14,9 @@
 #include "ivfinclude.h"
 #include "ivfincrabitq.h"
 #include "ivfincrabitqinclude.h"
+#include "ivfincresinclude.h"
+#include "ivfincres2include.h"
+#include "ivfrqresinclude.h"
 #include "lib/stringinfo.h"
 #include "libpq/pqformat.h"
 #include "port.h"				/* for strtof() */
@@ -49,6 +52,11 @@ PG_MODULE_MAGIC_EXT(.name = "vector", .version = "1.0.0");
 PG_MODULE_MAGIC;
 #endif
 
+/* Residual-search copies; full headers collide with ivfflat/ivfincrabitq. */
+void		IvfincresInit(void);
+void		Ivfincres2Init(void);
+void		IvfrqresInit(void);
+
 /*
  * Initialize index options and variables
  */
@@ -64,6 +72,12 @@ _PG_init(void)
 	IvfflatIncludeInit();
 	IvfincrabitqInit();
 	IvfincrabitqIncludeInit();
+	IvfincresInit();
+	IvfincresIncludeInit();
+	Ivfincres2Init();
+	Ivfincres2IncludeInit();
+	IvfrqresInit();
+	IvfrqresIncludeInit();
 }
 
 /*

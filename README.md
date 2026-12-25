@@ -13,6 +13,8 @@ Plus [ACID](https://en.wikipedia.org/wiki/ACID) compliance, point-in-time recove
 
 Have a lot of vectors? Use [quantization](#scaling) to scale
 
+> **Filtered Vector Search Fork (`faster-ivf-v1.0`):** Based on pgvector 1.0.0, this fork adds predicate pushdown and quantized hot-tier filtered search for IVFFlat — `CREATE INDEX ... INCLUDE (...)` (`IvfIncludeScan`), [`ivfincrabitq`](#ivfflat-with-rabitq-ivfincrabitq) (`INCLUDE` + 1-bit RaBitQ sketches + lazy exact reranking), and optional [B-tree pre-filtering](#ivfflat-pre-filtering) (`IvfPrefilterScan`). See [docs/filtered-ivf.md](docs/filtered-ivf.md) for details.
+
 [![Build Status](https://github.com/pgvector/pgvector/actions/workflows/build.yml/badge.svg)](https://github.com/pgvector/pgvector/actions)
 
 ## Installation
@@ -23,7 +25,7 @@ Compile and install the extension (supports Postgres 15+)
 
 ```sh
 cd /tmp
-git clone --branch v1.0.0 https://github.com/pgvector/pgvector.git
+git clone --branch faster-ivf-v1.0 https://github.com/aabylay/pgvector.git
 cd pgvector
 make
 make install # may need sudo
@@ -200,8 +202,11 @@ You can add an index to use approximate nearest neighbor search, which trades so
 
 Supported index types are:
 
-- [HNSW](#hnsw)
-- [IVFFlat](#ivfflat)
+- [HNSW](#hnsw) — graph index; best in-memory throughput for unfiltered queries and loose filters (`>= 10%` selectivity)
+- [IVFFlat](#ivfflat) — inverted-list index; supports [included-column predicate pushdown](#ivfflat-included-columns) (`INCLUDE`) and optional [B-tree pre-filtering](#ivfflat-pre-filtering)
+- [ivfincrabitq](#ivfflat-with-rabitq-ivfincrabitq) — `IVFFlat` with `INCLUDE` columns, 1-bit RaBitQ sketches, and bound-driven lazy reranking for selective and memory-constrained workloads
+
+Note: `sql/vector.sql` also includes experimental residual-distance access methods (`ivfincres`, `ivfincres2`, `ivfrqres`); use `ivfincrabitq` or `ivfflat` with `INCLUDE` for real workloads.
 
 ## HNSW
 
@@ -435,6 +440,82 @@ The phases for IVFFlat are:
 
 Note: `%` is only populated during the `loading tuples` phase
 
+## IVFFlat with RaBitQ (ivfincrabitq)
+
+`ivfincrabitq` extends `IVFFlat` with a per-list 1-bit RaBitQ sketch chain and optional `INCLUDE` column chains. Instead of reading full-precision vector pages for every passing entry, `ivfincrabitq` scans a small sequential *hot tier* (centroids, rotation matrix, included-column chains, directory, and 1-bit sketches — `4.7%`–`14.0%` of total index size), ranks candidates by a probabilistic distance lower bound, and fetches cold full-precision vector pages lazily only while a lower bound can enter the top-k (`O(k)` exact distances per query).
+
+This keeps throughput near in-memory speed when the full index exceeds `shared_buffers` (46–69 QPS under a 4 GB direct-I/O buffer pool where HNSW and plain `INCLUDE` collapse), beats iterative HNSW on selective and mixed filtered workloads, and speeds up unfiltered `IVFFlat` scans by `2.9x`–`9.7x`.
+
+Add an index with optional `INCLUDE` columns (`lists` is the only storage option).
+
+L2 distance
+
+```sql
+CREATE INDEX ON items USING ivfincrabitq (embedding vector_l2_ops)
+    INCLUDE (category_id, price) WITH (lists = 100);
+```
+
+Inner product
+
+```sql
+CREATE INDEX ON items USING ivfincrabitq (embedding vector_ip_ops)
+    INCLUDE (category_id, price) WITH (lists = 100);
+```
+
+Cosine distance
+
+```sql
+CREATE INDEX ON items USING ivfincrabitq (embedding vector_cosine_ops)
+    INCLUDE (category_id, price) WITH (lists = 100);
+```
+
+Supported scope and limits:
+
+- Key column: `vector` only, up to 2,000 dimensions (does not support `halfvec`, `bit`, `sparsevec`, or L1 distance)
+- Included columns: optional (`INCLUDE` may be omitted for unfiltered acceleration); up to 31 columns of fixed-width (`<= 512` B), `varchar(n)`, or `char(n)` (`n <= 512`) such that the cluster header fits on an 8 KiB page (up to 13 four-byte columns alongside `vector(2000)`)
+- B-tree pre-filtering (`IvfPrefilterScan`) is not ported to `ivfincrabitq`; use `INCLUDE` instead
+
+### Query Options (ivfincrabitq)
+
+Specify the number of probes (`-1` by default, which means `sqrt(lists)`)
+
+```sql
+SET ivfincrabitq.probes = 10;
+```
+
+Enable iterative scanning for selective filters (`off` by default)
+
+```sql
+SET ivfincrabitq.iterative_scan = relaxed_order;
+SET ivfincrabitq.max_probes = 100; -- defaults to 32768
+```
+
+Enable or disable included-column predicate pushdown (`on` by default)
+
+```sql
+SET ivfincrabitq.include_filter = off;
+```
+
+Specify the memory budget for the included-column passing set in kB (`-1` uses `work_mem` by default)
+
+```sql
+SET ivfincrabitq.include_mem = 256;
+```
+
+Enable or disable RaBitQ sketch pruning (`on` by default; `off` forces exact distance scoring on the same index)
+
+```sql
+SET ivfincrabitq.sketch = off;
+```
+
+Tune the error-bound width (`1.9` by default; higher values rerank more exact candidates for lower recall loss relative to exact scoring, `<0.56%` loss at `1.9`)
+
+```sql
+SET ivfincrabitq.epsilon = 2.5;
+```
+
+`ivfincrabitq` reports build progress through `pg_stat_progress_create_index` using the same phases as `IVFFlat`.
+
 ## Filtering
 
 There are a few ways to index nearest neighbor queries with a `WHERE` clause.
@@ -463,7 +544,7 @@ CREATE INDEX ON items USING hnsw (embedding vector_l2_ops);
 CREATE INDEX ON items USING ivfflat (embedding vector_l2_ops) WITH (lists = 100);
 ```
 
-With approximate indexes, filtering is applied *after* the index is scanned. If a condition matches 10% of rows, with HNSW and the default `hnsw.ef_search` of 40, only 4 rows will match on average. For more rows, enable [iterative index scans](#iterative-index-scans), which will automatically scan more of the index when needed.
+With HNSW and plain IVFFlat, filtering is applied *after* the index is scanned. If a condition matches 10% of rows, with HNSW and the default `hnsw.ef_search` of 40, only 4 rows will match on average. For more rows, enable [iterative index scans](#iterative-index-scans), which will automatically scan more of the index when needed.
 
 ```sql
 SET hnsw.iterative_scan = strict_order;
@@ -471,37 +552,19 @@ SET hnsw.iterative_scan = strict_order;
 SET ivfflat.iterative_scan = relaxed_order;
 ```
 
-#### IVFFlat Pre-filtering
+For selective and mixed filters, `IVFFlat` (`INCLUDE` or B-tree pre-filtering) and [`ivfincrabitq`](#ivfflat-with-rabitq-ivfincrabitq) push filter evaluation ahead of distance computation (and ahead of full-vector page reads in `ivfincrabitq`):
 
-For IVFFlat, when a B-tree (or expression / partial B-tree) index already exists on the filter column, pgvector can evaluate the filter *before* distance computations. The planner builds an `IvfPrefilterScan` that drains matching heap TIDs from the B-tree into an in-memory set, and the IVFFlat scan skips non-matching candidates. The IVFFlat index plan keeps the original `Filter` for correctness.
-
-```sql
-CREATE INDEX ON items (category_id);
-CREATE INDEX ON items USING ivfflat (embedding vector_l2_ops) WITH (lists = 100);
-
-SET ivfflat.iterative_scan = relaxed_order;
-SET ivfflat.max_probes = 100;
-
-EXPLAIN SELECT * FROM items WHERE category_id = 123 ORDER BY embedding <-> '[3,1,2]' LIMIT 5;
-```
-
-Supported filter forms (v1): `=`, `<`, `<=`, `>`, `>=`, `BETWEEN`, `IN` / `= ANY`, and `IS NULL`, including expression and partial B-tree indexes. The B-tree must already exist — pgvector does not create it. Pre-filtering does not change recall by itself; raise probes (or enable iterative scans) now that each probe is cheaper.
-
-Enable or disable pre-filtering (`on` by default)
-
-```sql
-SET ivfflat.prefilter = off;
-```
-
-Specify the memory budget for the prefilter TID set in kB (`-1` uses `work_mem` by default)
-
-```sql
-SET ivfflat.prefilter_mem = 256;
-```
+Workload / Constraint | Recommended Plan
+--- | ---
+Ultra-selective filter (`<= 0.1%`) on smaller tables | Exact `B-tree + Sort` (chosen automatically by planner cost)
+Selective or mixed filters on `vector`, or index larger than RAM | [`ivfincrabitq`](#ivfflat-with-rabitq-ivfincrabitq) with `INCLUDE`
+Selective filters needing exact IVFFlat scoring, minimal size (`+2%`–`7%`), or `halfvec`/`bit` | [IVFFlat with `INCLUDE`](#ivfflat-included-columns)
+Loose filters (`>= 10%` selectivity) fitting in memory | [HNSW](#hnsw) with `iterative_scan`
+Existing unmodified IVFFlat index + existing B-trees (no rebuild) | [IVFFlat B-tree pre-filtering](#ivfflat-pre-filtering)
 
 #### IVFFlat included columns
 
-An IVFFlat index can store scalar columns with `INCLUDE`. For a predicate on those columns, the scan reads the included values and skips the distance computation for entries that fail. This does not need a separate B-tree. The planner builds an `IvfIncludeScan`. The index plan keeps the original `Filter` for correctness.
+An IVFFlat index can store scalar columns with `INCLUDE`, decomposed into per-list column chains alongside a compact vector-page directory. For predicates on those columns, `IvfIncludeScan` evaluates arbitrary nested `AND`/`OR` trees on the narrow column chains, skips distance computations for failing entries, and uses the directory to skip reading vector pages with zero matching entries (`10x`–`34x` fewer low-selectivity buffer touches). Queries without filters never open column chains or directories, keeping unfiltered performance within `±1%`–`6%` of plain IVFFlat. The child `IndexScan` retains the full original `Filter` for MVCC visibility and fallback safety.
 
 ```sql
 CREATE INDEX ON items USING ivfflat (embedding vector_l2_ops)
@@ -511,15 +574,18 @@ SET ivfflat.iterative_scan = relaxed_order;
 SET ivfflat.max_probes = 100;
 
 SELECT * FROM items
-WHERE category_id = 123 AND price < 10
+WHERE ((category_id = 123 OR category_id = 456) AND price < 10)
+   OR (category_id = 789 AND note = 'ok')
 ORDER BY embedding <-> '[3,1,2]' LIMIT 5;
 ```
 
-The vector is the only key column. Included columns must be fixed-length, `varchar(n)`, or `char(n)`, with `n` at most 512. `text` is not supported.
+Supported predicates and column rules:
 
-A selective filter still needs more probes for recall. The included columns make those extra probes cheaper, because entries that fail the predicate skip the distance computation. `ivfflat.probes = 1` is still a poor choice for a very selective filter.
+- **Predicates:** arbitrarily nested `AND` and `OR` trees over included columns using `=`, `<`, `<=`, `>`, `>=`, `BETWEEN`, `IN` / `= ANY`, and `IS NULL` (`IS NOT NULL` and `NOT` are not pushed), with full support for explicit collations. On mixed `AND` clauses (such as `category_id = 789 AND note = 'ok'`), pushable branches still run inside the scan while unpushable branches stay on the child `Filter`; an `OR` group pushes only when all branches are pushable.
+- **Columns:** single vector key column (`vector`, `halfvec`, or `bit`) and up to 31 `INCLUDE` columns. Included columns must be fixed-length (`<= 512` B), `varchar(n)`, or `char(n)` with `n <= 512` (`text`, `bytea`, `numeric`, and arrays are not supported; `NULL` included values are supported). Each cluster header holding all chain pointers and its centroid must fit on an 8 KiB page (up to 14 four-byte columns alongside `vector(2000)`).
+- **Maintenance and safety:** supports incremental `INSERT`, `UPDATE`, and `DELETE`/`VACUUM` without rebuilding; under Row-Level Security, only leakproof or policy predicates are pushed.
 
-If a B-tree already exists on the filter column, the planner may choose [pre-filtering](#ivfflat-pre-filtering) instead. The two plans are independent. `ivfflat.prefilter` controls the B-tree plan, and `ivfflat.include_filter` controls the included-column plan.
+A selective filter still needs enough probes or `iterative_scan = relaxed_order` for recall (`ivfflat.probes = 1` is too low). If a B-tree already exists on the filter column, disable B-tree pre-filtering (`SET ivfflat.prefilter = off`) when queries are covered by `INCLUDE` so `IvfPrefilterScan` does not compete with `IvfIncludeScan` at medium selectivity.
 
 Enable or disable included-column filtering (`on` by default)
 
@@ -531,6 +597,40 @@ Specify the memory budget for the included-column passing set in kB (`-1` uses `
 
 ```sql
 SET ivfflat.include_mem = 256;
+```
+
+#### IVFFlat Pre-filtering
+
+For unmodified `IVFFlat` indexes when a B-tree (or expression / partial B-tree) index already exists on the filter column, pgvector can evaluate top-level conjunctive predicates *before* distance computations without rebuilding the vector index. The planner builds an `IvfPrefilterScan` that drains matching heap TIDs from the B-tree into an in-memory hash set, and the IVFFlat scan skips non-matching candidates while keeping the original `Filter` for correctness.
+
+```sql
+CREATE INDEX ON items (category_id);
+CREATE INDEX ON items USING ivfflat (embedding vector_l2_ops) WITH (lists = 100);
+
+SET ivfflat.iterative_scan = relaxed_order;
+SET ivfflat.max_probes = 100;
+
+EXPLAIN SELECT * FROM items WHERE category_id = 123 ORDER BY embedding <-> '[3,1,2]' LIMIT 5;
+```
+
+Supported filter forms: `=`, `<`, `<=`, `>`, `>=`, `BETWEEN`, `IN` / `= ANY`, and `IS NULL`, including expression and partial B-tree indexes. The B-tree must already exist — pgvector does not create it.
+
+Limitations compared to `INCLUDE` and `ivfincrabitq`:
+
+- Supports only top-level `AND` clauses (excludes `OR` and `NOT` trees) and requires constraining a leading column of a B-tree index
+- Drains a table-wide TID hash set proportional to selectivity (`O(sigma * N)`), cannot skip vector pages inside a probed list, and can regress at high selectivity (`>= 10%`) on large tables
+- Not supported on `ivfincrabitq`
+
+Enable or disable pre-filtering (`on` by default)
+
+```sql
+SET ivfflat.prefilter = off;
+```
+
+Specify the memory budget for the prefilter TID set in kB (`-1` uses `work_mem` by default)
+
+```sql
+SET ivfflat.prefilter_mem = 256;
 ```
 
 If filtering by only a few distinct values, consider [partial indexing](https://www.postgresql.org/docs/current/indexes-partial.html).
@@ -737,6 +837,12 @@ Use `EXPLAIN (ANALYZE, BUFFERS)` to debug performance.
 EXPLAIN (ANALYZE, BUFFERS) SELECT * FROM items ORDER BY embedding <-> '[3,1,2]' LIMIT 5;
 ```
 
+For filtered IVFFlat and `ivfincrabitq` scans, `EXPLAIN (ANALYZE)` also reports pushdown diagnostics:
+
+- `Include Filter` / `Include Fallback: memory` — the compiled `AND`/`OR` filter pushed into `IvfIncludeScan` or `IvfincrabitqIncludeScan` (or fallback reason if `include_mem` was exceeded)
+- `Sketch Candidates` / `Exact Distances` / `Sketch Fallback: memory` — RaBitQ candidates scored vs. lazy exact distances evaluated in `ivfincrabitq`
+- `Prefilter` / `Prefilter TIDs` / `Prefilter Fallback` — B-tree prefilter clauses, drained TID count, and any runtime fallback (`memory`, `disabled`, or `index`)
+
 #### Exact Search
 
 To speed up queries without an index, increase `max_parallel_workers_per_gather`.
@@ -783,6 +889,7 @@ For a smaller working set:
 
 1. Use the `halfvec` type instead of `vector` for tables
 2. Use [binary quantization](#binary-quantization) for indexes (with re-ranking for search)
+3. Use [`ivfincrabitq`](#ivfflat-with-rabitq-ivfincrabitq) for `vector` workloads whose full index exceeds `shared_buffers` — only the `4.7%`–`14.0%` hot tier is scanned sequentially per list while full vectors are read lazily (`O(k)` pages per query)
 
 Scale vertically by increasing memory, CPU, and storage on a single instance. Use existing tools to [tune parameters](#tuning) and [monitor performance](#monitoring).
 
@@ -979,11 +1086,14 @@ The index was likely created with too little data for the number of lists. Drop 
 DROP INDEX index_name;
 ```
 
-Results can also be limited by the number of probes (`ivfflat.probes`). Enabling iterative index scans can address this.
+Results can also be limited by the number of probes (`ivfflat.probes`, or `ivfincrabitq.probes`). Enabling iterative index scans can address this, especially with selective `WHERE` filters.
 
 ```sql
 SET ivfflat.iterative_scan = relaxed_order;
 SET ivfflat.max_probes = 100;
+-- or for ivfincrabitq:
+SET ivfincrabitq.iterative_scan = relaxed_order;
+SET ivfincrabitq.max_probes = 100;
 ```
 
 Note: This allows results to be slightly out of order by distance (use a materialized CTE to get strict ordering)
