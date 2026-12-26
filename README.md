@@ -1,8 +1,18 @@
-# pgvector
+# pgvector (Research Fork)
 
-Open-source vector similarity search for Postgres
+### About this Repo
 
-Store your vectors with the rest of your data. Supports:
+This repository is a fork of [pgvector](https://github.com/pgvector/pgvector) (based on v1.0.0), not the official upstream release. It is an active research work on predicate pushdown and quantized hot-tier filtered vector search for IVFFlat in Postgres:
+
+- `CREATE INDEX ... INCLUDE (...)` (`IvfIncludeScan`) — per-list included-column chains and vector-page skipping
+- [`ivfincrabitq`](#ivfflat-with-rabitq-ivfincrabitq) — `IVFFlat` with `INCLUDE` columns, 1-bit RaBitQ sketches, and lazy exact reranking
+- Optional [B-tree pre-filtering](#ivfflat-pre-filtering) (`IvfPrefilterScan`) and experimental residual-distance variants (`ivfincres`, `ivfincres2`, `ivfrqres`)
+
+Interfaces and on-disk layouts are research code under active development.
+
+### pgvector
+
+Open-source vector similarity search for Postgres. Store your vectors with the rest of your data. Supports:
 
 - exact and approximate nearest neighbor search
 - single-precision, half-precision, binary, and sparse vectors
@@ -11,17 +21,13 @@ Store your vectors with the rest of your data. Supports:
 
 Plus [ACID](https://en.wikipedia.org/wiki/ACID) compliance, point-in-time recovery, JOINs, and all of the other [great features](https://www.postgresql.org/about/) of Postgres
 
-Have a lot of vectors? Use [quantization](#scaling) to scale
-
-> **Filtered Vector Search Fork (`faster-ivf-v1.0`):** Based on pgvector 1.0.0, this fork adds predicate pushdown and quantized hot-tier filtered search for IVFFlat — `CREATE INDEX ... INCLUDE (...)` (`IvfIncludeScan`), [`ivfincrabitq`](#ivfflat-with-rabitq-ivfincrabitq) (`INCLUDE` + 1-bit RaBitQ sketches + lazy exact reranking), and optional [B-tree pre-filtering](#ivfflat-pre-filtering) (`IvfPrefilterScan`). See [docs/filtered-ivf.md](docs/filtered-ivf.md) for details.
-
-[![Build Status](https://github.com/pgvector/pgvector/actions/workflows/build.yml/badge.svg)](https://github.com/pgvector/pgvector/actions)
+Have a lot of vectors? Use [quantization](#scaling) or [`ivfincrabitq`](#ivfflat-with-rabitq-ivfincrabitq) to scale
 
 ## Installation
 
 ### Linux and Mac
 
-Compile and install the extension (supports Postgres 15+)
+Compile and install this research fork from source (supports Postgres 15+)
 
 ```sh
 cd /tmp
@@ -31,9 +37,9 @@ make
 make install # may need sudo
 ```
 
-See the [installation notes](#installation-notes---linux-and-mac) if you run into issues
+See the [installation notes](#installation-notes---linux-and-mac) if you run into issues.
 
-You can also install it with [Docker](#docker), [Homebrew](#homebrew), [PGXN](#pgxn), [APT](#apt), [Yum](#yum), [pkg](#pkg), [pacman](#pacman), [APK](#apk), or [conda-forge](#conda-forge), and it comes preinstalled with [Postgres.app](#postgresapp) and many [hosted providers](#hosted-postgres). There are also instructions for [GitHub Actions](https://github.com/pgvector/setup-pgvector).
+Note: Prebuilt packages below ([Docker](#docker), [Homebrew](#homebrew), [PGXN](#pgxn), [APT](#apt), [Yum](#yum), [pkg](#pkg), [pacman](#pacman), [APK](#apk), [conda-forge](#conda-forge), [Postgres.app](#postgresapp), [hosted providers](#hosted-postgres), and [GitHub Actions](https://github.com/pgvector/setup-pgvector)) install **upstream** `pgvector` and do not include the research extensions in this fork.
 
 ### Windows
 
@@ -42,15 +48,15 @@ Ensure [C++ support in Visual Studio](https://learn.microsoft.com/en-us/cpp/buil
 ```cmd
 set "PGROOT=C:\Program Files\PostgreSQL\19"
 cd %TEMP%
-git clone --branch v1.0.0 https://github.com/pgvector/pgvector.git
+git clone --branch faster-ivf-v1.0 https://github.com/aabylay/pgvector.git
 cd pgvector
 nmake /F Makefile.win
 nmake /F Makefile.win install
 ```
 
-See the [installation notes](#installation-notes---windows) if you run into issues
+See the [installation notes](#installation-notes---windows) if you run into issues.
 
-You can also install it with [Docker](#docker) or [conda-forge](#conda-forge).
+Note: [Docker](#docker) and [conda-forge](#conda-forge) install **upstream** `pgvector` without the research extensions.
 
 ## Getting Started
 
